@@ -3,7 +3,9 @@ import signal
 import threading
 
 from src.database import cache, worker_key
+from src.repositories.migrations import queue_pending
 from src.services.execution import execute_next
+from src.services.migration import run_next_migration
 
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,10 @@ def main():
     try:
         while not stopping.is_set():
             try:
-                active = execute_next()
+                # 先把仍用旧存法、且未建台账的批次排进迁移队列（幂等）
+                queue_pending("system")
+                # 迁移与复核互不阻塞：一边逐批搬运，一边照常处理刻工交版
+                active = run_next_migration() or execute_next()
             except Exception:
                 logger.exception("Retrying execution loop after service error")
                 active = False

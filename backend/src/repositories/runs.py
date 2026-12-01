@@ -1,21 +1,40 @@
 from sqlalchemy import and_, or_, select
 
-from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status
+from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status, Storage
 from src.database import engine
 from src.encoding import checksum, new_id, now_ms
-from src.models import inputs, results, runs
+from src.models import inputs, results, runs, sources
 from src.repositories.audit import record
+from src.repositories.sources import mark_retirable_if_idle
 
 
 public = [column for column in runs.c if column.name not in {"claim", "lease_at_ms"}]
 
 
 def enqueue(batch_id: str, actor: str):
-    row = {
-        "id": new_id(), "input_id": batch_id, "actor": actor,
-        "status": Status.QUEUED, "attempts": 0, "created_at_ms": now_ms(),
-    }
+    """复核排队时认下当前底稿；之后批次切换存法也照这份底稿做。"""
     with engine.begin() as connection:
+        batch = connection.execute(select(inputs).where(
+            inputs.c.id == batch_id
+        )).mappings().first()
+        if batch is None:
+            return None
+        source = connection.execute(select(sources).where(
+            sources.c.input_id == batch_id,
+            sources.c.storage == batch["storage"],
+        ).order_by(sources.c.created_at_ms.desc(), sources.c.id.desc()).limit(1)
+        ).mappings().first()
+        if source is None:
+            # 兼容迁移前已登记、尚未补底稿的旧批次
+            source = connection.execute(select(sources).where(
+                sources.c.input_id == batch_id
+            ).order_by(sources.c.created_at_ms.desc()).limit(1)).mappings().first()
+        row = {
+            "id": new_id(), "input_id": batch_id,
+            "source_id": source["id"] if source else None,
+            "actor": actor, "status": Status.QUEUED, "attempts": 0,
+            "created_at_ms": now_ms(),
+        }
         connection.execute(runs.insert().values(**row))
         record(connection, actor, Action.QUEUE, row["id"])
     return row
@@ -37,14 +56,46 @@ def claim_next():
                 status=Status.FAILED, finished_at_ms=now, claim=None, lease_at_ms=None,
                 error="Execution lease expired repeatedly",
             ))
+            _release_sources(connection)
             record(connection, row["actor"], Action.COMPLETE, row["id"])
             return None
         claim = new_id()
         connection.execute(runs.update().where(runs.c.id == row["id"]).values(
-            status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim, lease_at_ms=now + LEASE_MS,
+            status=Status.RUNNING, attempts=row["attempts"] + 1,
+            claim=claim, lease_at_ms=now + LEASE_MS,
         ))
-        payload = connection.execute(select(inputs.c.payload).where(inputs.c.id == row["input_id"])).scalar_one()
-        return row["id"], claim, row["actor"], payload
+        source = _load_source(connection, row)
+        return row["id"], claim, row["actor"], source
+
+
+def _load_source(connection, run_row) -> dict:
+    """按 run 绑定的底稿取数；没有绑定信息时回退到批次当前存法。"""
+    source = None
+    if run_row["source_id"] is not None:
+        source = connection.execute(select(sources).where(
+            sources.c.id == run_row["source_id"]
+        )).mappings().first()
+    if source is None:
+        batch = connection.execute(select(inputs).where(
+            inputs.c.id == run_row["input_id"]
+        )).mappings().first()
+        source = connection.execute(select(sources).where(
+            sources.c.input_id == run_row["input_id"],
+            sources.c.storage == batch["storage"],
+        ).order_by(sources.c.created_at_ms.desc()).limit(1)).mappings().first()
+    if source is None:
+        # 最旧数据的兜底：直接读批次上的 JSON
+        batch = connection.execute(select(inputs).where(
+            inputs.c.id == run_row["input_id"]
+        )).mappings().first()
+        return {"id": None, "storage": Storage.LEGACY, "legacy_payload": batch["payload"]}
+    if source["storage"] == Storage.LEGACY and source["legacy_payload"] is None:
+        batch = connection.execute(select(inputs).where(
+            inputs.c.id == run_row["input_id"]
+        )).mappings().first()
+        source = dict(source)
+        source["legacy_payload"] = batch["payload"]
+    return dict(source)
 
 
 def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bool:
@@ -62,7 +113,13 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
                 run_id=run_id, checksum=checksum(evidence), evidence=evidence,
             ))
         record(connection, actor, Action.COMPLETE, run_id)
+        # 复核结束可能让旧底稿满足清理条件
+        _release_sources(connection)
         return True
+
+
+def _release_sources(connection) -> None:
+    mark_retirable_if_idle(connection)
 
 
 def get_run(run_id: str):

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from src.database import cache, dependencies_ready, worker_key
+from src.database import dependencies_ready, worker_key
+from src import database
 from src.repositories.audit import list_audits
 from src.security.access import is_admin
 from src.services.profile import describe
@@ -13,7 +14,7 @@ router = APIRouter(tags=["service"])
 def health():
     try:
         dependencies_ready()
-        worker_online = bool(cache.get(worker_key))
+        worker_online = bool(database.cache.get(worker_key))
     except Exception as error:
         raise HTTPException(503, "A service dependency is unavailable") from error
     return {"status": "ready", "worker_online": worker_online}
